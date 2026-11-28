@@ -1079,10 +1079,15 @@ bool touch_ui_layer_hit(float x, float y) {
 // Maps a point on the touchscreen (DS pixels, as displayed) back to the DS
 // pixel of the unscaled layer under it. False when the point is outside the
 // DS screen after the mapping, which is where the shrunken UI has nothing.
+// The touch held began on the shrunken UI, with nds_title_touch_ui_hit
+// set: it is mapped through the scale even where touches are read 1:1.
+bool g_touch_press_on_ui = false;
+
 bool touch_ui_unscale(float* x, float* y) {
     const float s = g_touch_ui_scale.load(std::memory_order_relaxed);
-    if (s >= 1.0f || s <= 0.0f || nds_title_touch_unscaled() ||
-        nds_title_touch_stick())
+    if (s >= 1.0f || s <= 0.0f) return true;
+    if ((nds_title_touch_unscaled() || nds_title_touch_stick()) &&
+        !g_touch_press_on_ui)
         return true;
     const float ax = g_touch_ui_anchor_x.load(std::memory_order_relaxed);
     const float ay = g_touch_ui_anchor_y.load(std::memory_order_relaxed);
@@ -7040,11 +7045,29 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 }
                 mouse_down = true;
                 ++host_touch_presses;
+                // A press on the shrunken UI where the title asks for it
+                // (a scaled button over a screen read 1:1): the UI's tap,
+                // mapped through the scale, not the stick's.
+                g_touch_press_on_ui =
+                    nds_title_touch_ui_hit() &&
+                    (g_wide_touch_hit.valid
+                         ? touch_ui_layer_hit(g_wide_touch_hit.x,
+                                              g_wide_touch_hit.y)
+                         : touch_ui_layer_hit(
+                               event.button.x - bottom_content_left,
+                               event.button.y -
+                                   (options.screen_layout ==
+                                                NdsScreenLayout::Separate ||
+                                            options.screen_layout ==
+                                                NdsScreenLayout::Single
+                                        ? 0.0f
+                                        : float(kScreenHeight))));
                 // A stick pressed on a widened view: a press beside the
                 // native screen lands inside it, far enough from its edges
                 // (and below the title's corner buttons) to be dragged any
                 // way, and the drag follows by the same offset.
-                touch_stick = g_wide_touch_hit.valid && nds_title_touch_stick();
+                touch_stick = g_wide_touch_hit.valid &&
+                              nds_title_touch_stick() && !g_touch_press_on_ui;
                 if (touch_stick) {
                     constexpr float kStickMargin = 48.0f;
                     const float nx = g_wide_touch_hit.x;
@@ -7072,7 +7095,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     static_cast<int>(std::floor(touch_stick_press_y)));
                 // Beyond the native screen with no stick: a tap at its nearest
                 // edge point, in the guest's own (unscaled) coordinates.
-                touch_edge = !touch_stick && g_wide_touch_hit.valid &&
+                touch_edge = !touch_stick && !g_touch_press_on_ui &&
+                             g_wide_touch_hit.valid &&
                              nds_title_touch_outside() &&
                              (g_wide_touch_hit.x < 0.0f ||
                               g_wide_touch_hit.x >= kScreenWidth ||
@@ -7106,6 +7130,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 mouse_down = false;
                 touch_stick = false;
                 touch_edge = false;
+                g_touch_press_on_ui = false;
                 if (touch_button_latched >= 0 && touch_button_latch_frames < 0)
                     touch_button_latch_frames = 6;
                 // A host click can begin and end while the emulation thread is

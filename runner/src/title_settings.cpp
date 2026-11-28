@@ -480,6 +480,18 @@ bool nds_title_touch_unscaled() {
 }
 
 namespace {
+std::atomic<bool> g_touch_ui_hit{false};
+}  // namespace
+
+void nds_title_set_touch_ui_hit(bool hit) {
+    g_touch_ui_hit.store(hit, std::memory_order_relaxed);
+}
+
+bool nds_title_touch_ui_hit() {
+    return g_touch_ui_hit.load(std::memory_order_relaxed);
+}
+
+namespace {
 std::atomic<bool> g_touch_stick{false};
 std::atomic<bool> g_touch_outside{false};
 }  // namespace

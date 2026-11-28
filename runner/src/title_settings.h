@@ -118,6 +118,14 @@ bool nds_title_unscaled_touch_rect(int* x0, int* y0, int* x1, int* y1);
 // the frontend reads it.
 void nds_title_set_touch_unscaled(bool unscaled);
 bool nds_title_touch_unscaled();
+// While set, a press that lands where the shrunken UI is drawn (an opaque
+// pixel of the fixed-size layers) is mapped back through their scale, it
+// and its drag, even with touches unscaled or the touchscreen a stick: the
+// title has a scaled button over a screen read 1:1 (DQ9's treasure search,
+// its HUD over the field walk's stick). Off by default. The title thread
+// sets it, the frontend reads it.
+void nds_title_set_touch_ui_hit(bool hit);
+bool nds_title_touch_ui_hit();
 
 // While set, the touchscreen is a floating stick (DQ9's field walk: held
 // anywhere, it walks the way the stylus is dragged from the press). With the
