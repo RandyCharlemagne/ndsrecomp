@@ -57,6 +57,21 @@ const NdsBuiltinRecipe* recipe_for(const std::string& sha1,
     return nullptr;
 }
 
+// The names of the [[game.releases]] this build runs, comma-separated: the
+// expected image and those a built-in recipe rebuilds it from.
+std::string supported_releases(const NdsFrontendOptions& options) {
+    const std::string& expected = options.expected_rom_sha1;
+    std::string out;
+    for (const NdsRelease& release : options.releases) {
+        if (release.name.empty() ||
+            (release.sha1 != expected && !recipe_for(release.sha1, expected)))
+            continue;
+        if (!out.empty()) out += ", ";
+        out += release.name;
+    }
+    return out;
+}
+
 #if defined(NDS_EMBEDDED_DUMPS)
 const unsigned char kEmbeddedBios7[] = {
 #include "embedded_biosnds7.rom.inc"
@@ -170,7 +185,7 @@ enum class Text {
     AskRom, NoRomSelected, ChooseRom, Quit, PickRomTitle, ErrorTitle,
     FileUnreadable, SelectedFile, NotThisRom, NotThisFolder, NoPicker,
     CannotUnpack, CannotConvert, PickBiosTitle, PutBios, BiosMissing, And,
-    Count
+    SupportedReleases, Count
 };
 
 const char* const kTexts[][static_cast<int>(Text::Count)] = {
@@ -184,7 +199,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Cannot start the game",
         "The selected file could not be read.",
         "The selected file",
-        "{file} is not the ROM this build runs: {game}, SHA-1 {sha1}.",
+        "{file} is not a ROM this build runs. Select an uncompressed {game} "
+        "ROM (a .nds file, not a .zip or .7z).",
         "{path} is not the unpacked ROM this build runs.",
         "No file picker is available. Start the game with the ROM's path as "
         "its only argument.",
@@ -194,6 +210,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Put {files} in {dir}.",
         "{dir} must contain {files}.",
         "and",
+        "Supported releases: {releases}.",
     },
     {   // French
         "Pour jouer, sélectionnez votre propre ROM de {game} (un fichier "
@@ -205,8 +222,9 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Impossible de lancer le jeu",
         "Le fichier sélectionné n'a pas pu être lu.",
         "Le fichier sélectionné",
-        "{file} n'est pas la ROM que cette version utilise : {game}, SHA-1 "
-        "{sha1}.",
+        "{file} n'est pas une ROM que cette version utilise. Sélectionnez "
+        "une ROM de {game} non compressée (un fichier .nds, pas un .zip ou "
+        "un .7z).",
         "{path} n'est pas la ROM décompressée que cette version utilise.",
         "Aucun sélecteur de fichiers n'est disponible. Lancez le jeu avec le "
         "chemin de la ROM comme seul argument.",
@@ -216,6 +234,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Placez {files} dans {dir}.",
         "{dir} doit contenir {files}.",
         "et",
+        "Versions prises en charge : {releases}.",
     },
     {   // German
         "Wähle zum Spielen auf dem nächsten Bildschirm dein eigenes ROM von "
@@ -227,8 +246,9 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Das Spiel kann nicht gestartet werden",
         "Die ausgewählte Datei konnte nicht gelesen werden.",
         "Die ausgewählte Datei",
-        "{file} ist nicht das ROM, das diese Version ausführt: {game}, SHA-1 "
-        "{sha1}.",
+        "{file} ist kein ROM, das diese Version ausführt. Wähle ein "
+        "unkomprimiertes ROM von {game} aus (eine .nds-Datei, keine .zip "
+        "oder .7z).",
         "{path} ist nicht das entpackte ROM, das diese Version ausführt.",
         "Es ist keine Dateiauswahl verfügbar. Starte das Spiel mit dem Pfad "
         "des ROMs als einzigem Argument.",
@@ -238,6 +258,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Lege {files} in {dir} ab.",
         "{dir} muss {files} enthalten.",
         "und",
+        "Unterstützte Versionen: {releases}.",
     },
     {   // Italian
         "Per giocare, seleziona la tua ROM di {game} (un file .nds) nella "
@@ -249,8 +270,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Impossibile avviare il gioco",
         "Impossibile leggere il file selezionato.",
         "Il file selezionato",
-        "{file} non è la ROM che questa versione esegue: {game}, SHA-1 "
-        "{sha1}.",
+        "{file} non è una ROM che questa versione esegue. Seleziona una ROM "
+        "di {game} non compressa (un file .nds, non uno .zip o .7z).",
         "{path} non è la ROM estratta che questa versione esegue.",
         "Nessun selettore di file disponibile. Avvia il gioco con il percorso "
         "della ROM come unico argomento.",
@@ -260,6 +281,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Metti {files} in {dir}.",
         "{dir} deve contenere {files}.",
         "e",
+        "Versioni supportate: {releases}.",
     },
     {   // Spanish
         "Para jugar, selecciona tu propia ROM de {game} (un archivo .nds) en "
@@ -271,8 +293,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "No se puede iniciar el juego",
         "No se ha podido leer el archivo seleccionado.",
         "El archivo seleccionado",
-        "{file} no es la ROM que ejecuta esta versión: {game}, SHA-1 "
-        "{sha1}.",
+        "{file} no es una ROM que ejecute esta versión. Selecciona una ROM "
+        "de {game} sin comprimir (un archivo .nds, no un .zip o .7z).",
         "{path} no es la ROM descomprimida que ejecuta esta versión.",
         "No hay ningún selector de archivos disponible. Inicia el juego con "
         "la ruta de la ROM como único argumento.",
@@ -282,6 +304,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "Coloca {files} en {dir}.",
         "{dir} debe contener {files}.",
         "y",
+        "Versiones compatibles: {releases}.",
     },
 };
 
@@ -575,6 +598,22 @@ bool read_bytes(const fs::path& path, std::vector<uint8_t>* bytes) {
     bytes->assign(std::istreambuf_iterator<char>(in),
                   std::istreambuf_iterator<char>());
     return true;
+}
+
+// Gives a trimmed ROM back the filler it was cut from: everything past the
+// used size (header 0x80) up to the chip's capacity (header 0x14, 128 KB <<
+// n) is 0xFF on the cartridge, so padding restores the dump byte for byte.
+void untrim(std::vector<uint8_t>* rom) {
+    if (rom->size() < 0x200u) return;
+    const uint8_t* h = rom->data();
+    if (h[0x14] > 12) return;  // over 512 MB: not a DS cartridge
+    const size_t capacity = size_t{0x20000} << h[0x14];
+    const size_t used = static_cast<size_t>(h[0x80]) | (size_t{h[0x81]} << 8) |
+                        (size_t{h[0x82]} << 16) | (size_t{h[0x83]} << 24);
+    if (used == 0 || used > capacity || rom->size() < used ||
+        rom->size() >= capacity)
+        return;
+    rom->resize(capacity, 0xFF);
 }
 
 // A folder converted from another release keeps that release's image here
@@ -914,6 +953,7 @@ bool resolve_rom(const fs::path& root, const fs::path& settings,
             std::error_code ec;
             fs::remove(path, ec);
         }
+        untrim(&bytes);
         if (read) {
             const Install install = install_rom(library, options, bytes, rom);
             if (install == Install::Failed) return false;
@@ -922,12 +962,22 @@ bool resolve_rom(const fs::path& root, const fs::path& settings,
                 return true;
             }
         }
-        nds_player_error(tr(
+        if (!read) {
+            nds_player_error(tr(Text::FileUnreadable));
+            if (argument) return false;
+            candidate.clear();
+            continue;
+        }
+        std::string message = tr(
             Text::NotThisRom,
             {{"file", imported ? tr(Text::SelectedFile)
                                : path.filename().string()},
-             {"game", nds_game_display_name(options)},
-             {"sha1", expected}}));
+             {"game", nds_game_display_name(options)}});
+        const std::string releases = supported_releases(options);
+        if (!releases.empty())
+            message += " " + tr(Text::SupportedReleases,
+                                {{"releases", releases}});
+        nds_player_error(message);
         if (argument) return false;
         candidate.clear();
     }
@@ -1296,6 +1346,7 @@ std::string read_source(const fs::path& source, std::vector<uint8_t>* rom) {
     }
     if (!fs::is_regular_file(source, ec) || !read_bytes(source, rom))
         return "Cannot read " + source.string() + ".";
+    untrim(rom);
     return {};
 }
 
