@@ -364,12 +364,43 @@ bool read_code(const fs::path& dir, const Folder& folder,
     return fail(error, name + " is not in the overlay table");
 }
 
-bool link_or_copy(const fs::path& from, const fs::path& to) {
+// A plain read/write copy. Android's shared storage (FUSE) takes no hard
+// links, and the NDK libc++'s fs::copy_file only uses sendfile(), which some
+// devices' kernels refuse there.
+bool link_or_copy(const fs::path& from, const fs::path& to, std::string* why) {
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
     fs::create_hard_link(from, to, ec);
     if (!ec) return true;
-    return fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
+    std::ifstream in(from, std::ios::binary);
+    if (!in) {
+        *why = "cannot open " + from.string();
+        return false;
+    }
+    std::ofstream out(to, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        *why = "cannot create " + to.string();
+        return false;
+    }
+    std::vector<char> buffer(1 << 20);
+    while (in) {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0 && !out.write(buffer.data(), got)) {
+            *why = "cannot write " + to.string();
+            return false;
+        }
+    }
+    if (in.bad()) {
+        *why = "cannot read " + from.string();
+        return false;
+    }
+    out.close();
+    if (!out) {
+        *why = "cannot write " + to.string();
+        return false;
+    }
+    return true;
 }
 
 NdsReleasePrepare g_prepare = nullptr;
@@ -722,18 +753,20 @@ bool nds_release_convert_folder(const fs::path& unpacked, const fs::path& dest,
         if (!write_file(tmp / name, *data))
             return abandon("cannot write " + (tmp / name).string());
 
+    std::string why;
     auto copy_rest = [&](const std::string& name) {
         if (written.count(name) || name == old_footer_name) return true;
-        return link_or_copy(source / name, tmp / name);
+        return link_or_copy(source / name, tmp / name, &why);
     };
     for (const char* table : {"regions", "extra"})
         if (const toml::table* t = folder.manifest[table].as_table())
             for (const auto& [key, value] : *t)
                 if (!copy_rest(std::string(key.str())))
-                    return abandon("cannot copy " + std::string(key.str()));
+                    return abandon("cannot copy " + std::string(key.str()) +
+                                   ": " + why);
     for (const toml::node& node : *fat) {
         const std::string name = (*node.as_array())[0].value_or(std::string());
-        if (!copy_rest(name)) return abandon("cannot copy " + name);
+        if (!copy_rest(name)) return abandon("cannot copy " + name + ": " + why);
     }
 
     // rom.toml: the source's, with the ARM9 footer moved and the identity
