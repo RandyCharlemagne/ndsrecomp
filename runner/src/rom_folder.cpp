@@ -1,4 +1,5 @@
 #include "rom_folder.h"
+#include "progress.h"
 
 #include <algorithm>
 #include <chrono>
@@ -272,12 +273,15 @@ bool nds_rom_folder_unpack(const std::vector<uint8_t>& rom,
     tmp += ".partial";
     std::error_code ec;
     fs::remove_all(tmp, ec);
+    const size_t parts = regions.size() + extra.size() + files.size();
+    size_t written = 0;
     for (const std::vector<Part>* list : {&regions, &extra, &files}) {
         for (const Part& p : *list) {
             if (!write_file(tmp / p.name, rom.data() + p.offset, p.size)) {
                 fs::remove_all(tmp, ec);
                 return fail(error, "cannot write " + (tmp / p.name).string());
             }
+            nds_progress_step(++written, parts);
         }
     }
 

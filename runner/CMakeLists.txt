@@ -831,6 +831,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/player_launch.cpp
     src/rom_folder.cpp
     src/release_recipe.cpp
+    src/progress.cpp
     src/log_file.cpp
     src/relative_mouse_touch.cpp
     src/frontend.cpp
@@ -1633,6 +1634,7 @@ add_test(NAME cpu_render_handoff_test COMMAND cpu_render_handoff_test)
   add_executable(rom_folder_test
       tests/rom_folder_test.cpp
       src/rom_folder.cpp
+      src/progress.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support/sha1.cpp)
 target_include_directories(rom_folder_test PRIVATE src
     ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support)

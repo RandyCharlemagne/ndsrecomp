@@ -1,4 +1,5 @@
 #include "release_recipe.h"
+#include "progress.h"
 
 #include <algorithm>
 #include <cstring>
@@ -606,6 +607,7 @@ bool nds_release_convert_folder(const fs::path& unpacked, const fs::path& dest,
         std::error_code ec;
         fs::remove_all(prepared_dir, ec);
         cleanup.dir = prepared_dir;
+        nds_progress_part(0, 0.6);
         if (!g_prepare(unpacked, prepared_dir, &prepared, error)) return false;
         if (prepared) source = prepared_dir;
     }
@@ -630,7 +632,10 @@ bool nds_release_convert_folder(const fs::path& unpacked, const fs::path& dest,
     nds_visit_configured_title_banks(recipe.info.runs_as.c_str(), collect, &rows);
 
     std::map<std::string, std::vector<uint8_t>> rebuilt;
+    nds_progress_part(0.6, 0.8);
+    size_t files_done = 0;
     for (const RecipeFile& f : recipe.files) {
+        nds_progress_step(files_done++, recipe.files.size());
         std::vector<uint8_t> other, known, have;
         if (f.name == "header.bin") {
             other = folder.header;
@@ -661,6 +666,7 @@ bool nds_release_convert_folder(const fs::path& unpacked, const fs::path& dest,
     if (!arm9_params(source, folder, &params, error)) return false;
     if (uint64_t{params} + 0x18 > arm9.size() || params + 0x18 > 0x4000)
         return fail(error, "the rebuilt ARM9's module params are out of place");
+    nds_progress_part(0.8, 0.85);
     {
         std::vector<uint8_t> packed, check;
         if (!nds_code_compress(arm9, 0x4000, &packed))
@@ -758,15 +764,18 @@ bool nds_release_convert_folder(const fs::path& unpacked, const fs::path& dest,
         if (written.count(name) || name == old_footer_name) return true;
         return link_or_copy(source / name, tmp / name, &why);
     };
+    nds_progress_part(0.85, 1);
     for (const char* table : {"regions", "extra"})
         if (const toml::table* t = folder.manifest[table].as_table())
             for (const auto& [key, value] : *t)
                 if (!copy_rest(std::string(key.str())))
                     return abandon("cannot copy " + std::string(key.str()) +
                                    ": " + why);
+    size_t copied = 0;
     for (const toml::node& node : *fat) {
         const std::string name = (*node.as_array())[0].value_or(std::string());
         if (!copy_rest(name)) return abandon("cannot copy " + name + ": " + why);
+        nds_progress_step(++copied, fat->size());
     }
 
     // rom.toml: the source's, with the ARM9 footer moved and the identity

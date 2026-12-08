@@ -8,7 +8,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@
 #include "sha1.h"
 #include "rom_folder.h"
 #include "release_recipe.h"
+#include "progress.h"
 #include "rom_title.h"
 
 namespace fs = std::filesystem;
@@ -185,7 +188,7 @@ enum class Text {
     AskRom, NoRomSelected, ChooseRom, Quit, PickRomTitle, ErrorTitle,
     FileUnreadable, SelectedFile, NotThisRom, NotThisFolder, NoPicker,
     CannotUnpack, CannotConvert, PickBiosTitle, PutBios, BiosMissing, And,
-    SupportedReleases, Count
+    SupportedReleases, Preparing, Count
 };
 
 const char* const kTexts[][static_cast<int>(Text::Count)] = {
@@ -211,6 +214,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "{dir} must contain {files}.",
         "and",
         "Supported releases: {releases}.",
+        "Preparing the game files",
     },
     {   // French
         "Pour jouer, sélectionnez votre propre ROM de {game} (un fichier "
@@ -235,6 +239,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "{dir} doit contenir {files}.",
         "et",
         "Versions prises en charge : {releases}.",
+        "Préparation des fichiers du jeu",
     },
     {   // German
         "Wähle zum Spielen auf dem nächsten Bildschirm dein eigenes ROM von "
@@ -259,6 +264,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "{dir} muss {files} enthalten.",
         "und",
         "Unterstützte Versionen: {releases}.",
+        "Spieldateien werden vorbereitet",
     },
     {   // Italian
         "Per giocare, seleziona la tua ROM di {game} (un file .nds) nella "
@@ -282,6 +288,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "{dir} deve contenere {files}.",
         "e",
         "Versioni supportate: {releases}.",
+        "Preparazione dei file di gioco",
     },
     {   // Spanish
         "Para jugar, selecciona tu propia ROM de {game} (un archivo .nds) en "
@@ -305,6 +312,7 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "{dir} debe contener {files}.",
         "y",
         "Versiones compatibles: {releases}.",
+        "Preparando los archivos del juego",
     },
 };
 
@@ -467,6 +475,68 @@ DialogResult pick_file(const std::string&, std::string*) {
 }
 DialogResult pick_folder(const std::string&, std::string*) {
     return DialogResult::Unavailable;
+}
+#endif
+
+// Runs `work` on another thread while a small window shows its progress
+// (progress.h), titled `title`; closing the window quits (what the work
+// leaves half done is removed by the next run). Without a window to show
+// (no SDL video, Android) the work runs here.
+#if defined(NDS_HAVE_SDL3) && !defined(__ANDROID__)
+bool run_with_progress(const std::string& title,
+                       const std::function<bool()>& work) {
+    nds_progress_reset();
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return work();
+    constexpr int kWidth = 420, kHeight = 76;
+    SDL_Window* window = nullptr;
+    SDL_Renderer* renderer = nullptr;
+    if (!SDL_CreateWindowAndRenderer(title.c_str(), kWidth, kHeight, 0, &window,
+                                     &renderer)) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return work();
+    }
+    SDL_SetRenderVSync(renderer, 1);
+    std::atomic<bool> done{false};
+    bool ok = false;
+    std::thread worker([&] {
+        ok = work();
+        done.store(true);
+    });
+    while (!done.load()) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT ||
+                event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                std::_Exit(0);
+        }
+        const double value = nds_progress_value();
+        SDL_SetRenderDrawColor(renderer, 0x20, 0x22, 0x28, 0xFF);
+        SDL_RenderClear(renderer);
+        const SDL_FRect frame{16, 34, kWidth - 32.0f, 22};
+        SDL_SetRenderDrawColor(renderer, 0x3A, 0x3D, 0x46, 0xFF);
+        SDL_RenderFillRect(renderer, &frame);
+        const SDL_FRect bar{frame.x + 2, frame.y + 2,
+                            float((frame.w - 4) * value), frame.h - 4};
+        SDL_SetRenderDrawColor(renderer, 0x4C, 0x9A, 0xFF, 0xFF);
+        SDL_RenderFillRect(renderer, &bar);
+        // SDL's debug font: 8 px ASCII glyphs.
+        char percent[8];
+        std::snprintf(percent, sizeof percent, "%d%%", int(value * 100 + 0.5));
+        SDL_SetRenderDrawColor(renderer, 0xE8, 0xEA, 0xF0, 0xFF);
+        SDL_RenderDebugText(renderer, kWidth - 16.0f - 8.0f * std::strlen(percent),
+                            14, percent);
+        SDL_RenderPresent(renderer);
+        SDL_Delay(16);
+    }
+    worker.join();
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return ok;
+}
+#else
+bool run_with_progress(const std::string&, const std::function<bool()>& work) {
+    return work();
 }
 #endif
 
@@ -724,11 +794,16 @@ Install install_rom(const fs::path& library, const NdsFrontendOptions& options,
     }
     std::error_code ec;
     fs::create_directories(library, ec);
+    // The work runs on another thread under a progress window; its error is
+    // shown here, after the window is gone.
     std::string error;
     if (!recipe) {
         std::fprintf(stderr, "[player] unpacking the ROM to %s\n",
                      dir->string().c_str());
-        if (!nds_rom_folder_unpack(rom, *dir, &error)) {
+        const bool ok = run_with_progress(tr(Text::Preparing), [&] {
+            return nds_rom_folder_unpack(rom, *dir, &error);
+        });
+        if (!ok) {
             nds_player_error(tr(Text::CannotUnpack, {{"error", error}}));
             return Install::Failed;
         }
@@ -737,34 +812,46 @@ Install install_rom(const fs::path& library, const NdsFrontendOptions& options,
     // A plain unpack of this image already in place is converted as it is.
     const bool unpacked = folder_is(*dir, sha1, "");
     fs::path source = *dir;
-    if (!unpacked) {
-        source += ".unpacked";
-        fs::remove_all(source, ec);
-        std::fprintf(stderr, "[player] unpacking the ROM to %s\n",
-                     source.string().c_str());
-        if (!nds_rom_folder_unpack(rom, source, &error)) {
-            nds_player_error(tr(Text::CannotUnpack, {{"error", error}}));
-            return Install::Failed;
+    Text failed = Text::CannotConvert;
+    const bool ok = run_with_progress(tr(Text::Preparing), [&] {
+        std::error_code ec;
+        if (!unpacked) {
+            source += ".unpacked";
+            fs::remove_all(source, ec);
+            std::fprintf(stderr, "[player] unpacking the ROM to %s\n",
+                         source.string().c_str());
+            nds_progress_stage(0, 0.35);
+            if (!nds_rom_folder_unpack(rom, source, &error)) {
+                failed = Text::CannotUnpack;
+                return false;
+            }
         }
-    }
-    fs::path converted = *dir;
-    converted += ".converted";
-    fs::remove_all(converted, ec);
-    std::fprintf(stderr, "[player] rebuilding the code of %s to run as %s\n",
-                 source.string().c_str(), expected.c_str());
-    if (!nds_release_convert_folder(source, converted, recipe->data,
-                                    recipe->size, &error)) {
+        fs::path converted = *dir;
+        converted += ".converted";
         fs::remove_all(converted, ec);
-        if (!unpacked) fs::remove_all(source, ec);
-        nds_player_error(tr(Text::CannotConvert, {{"error", error}}));
-        return Install::Failed;
-    }
-    keep_original(converted, rom);
-    fs::remove_all(source, ec);
-    fs::remove_all(*dir, ec);
-    fs::rename(converted, *dir, ec);
-    if (ec) {
-        nds_player_error("Cannot create " + dir->string() + ": " + ec.message());
+        std::fprintf(stderr, "[player] rebuilding the code of %s to run as %s\n",
+                     source.string().c_str(), expected.c_str());
+        nds_progress_stage(unpacked ? 0 : 0.35, 1);
+        if (!nds_release_convert_folder(source, converted, recipe->data,
+                                        recipe->size, &error)) {
+            fs::remove_all(converted, ec);
+            if (!unpacked) fs::remove_all(source, ec);
+            return false;
+        }
+        keep_original(converted, rom);
+        fs::remove_all(source, ec);
+        fs::remove_all(*dir, ec);
+        fs::rename(converted, *dir, ec);
+        if (ec) {
+            failed = Text::Count;
+            error = "Cannot create " + dir->string() + ": " + ec.message();
+            return false;
+        }
+        return true;
+    });
+    if (!ok) {
+        nds_player_error(failed == Text::Count ? error
+                                               : tr(failed, {{"error", error}}));
         return Install::Failed;
     }
     return Install::Done;
