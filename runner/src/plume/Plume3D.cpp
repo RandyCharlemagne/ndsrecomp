@@ -570,9 +570,10 @@ void setup_polygon(RendererPolygon* rp, const Polygon* polygon) {
     }
 }
 
-// The polygon attribute word the shaders get (VSInput words.z).
+// The polygon attribute word the shaders get (VSInput words.z): blending,
+// depth-equal, fog, all six polygon ID bits and the texture page.
 uint32_t vertex_attr(const Polygon* poly) {
-    uint32_t attr = poly->Attr & 0x1F00C8F0;
+    uint32_t attr = poly->Attr & (0x3F00C8F0u | melonDS::kTexPageAttrMask);
     if (poly->FacingView) attr |= 1u << 8;
     if (poly->WBuffer) attr |= 1u << 9;
     return attr;
