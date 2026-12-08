@@ -114,4 +114,12 @@ function(nds_add_plume_renderer target)
         NDS_HAVE_COMPUTE_RENDERER=1
         NDS_USE_PLUME=1)
     target_link_libraries(${target} PRIVATE plume)
+    # plume_apple.mm uses these, and plume's static library does not link them.
+    if(APPLE)
+        target_link_libraries(${target} PRIVATE
+            "-framework AppKit"
+            "-framework Foundation"
+            "-framework CoreFoundation"
+            "-framework IOKit")
+    endif()
 endfunction()
