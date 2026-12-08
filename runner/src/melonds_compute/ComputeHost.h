@@ -113,14 +113,23 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
 struct ANativeWindow;
 void nds_compute_host_set_bottom_window(ANativeWindow* window);
 bool nds_compute_host_has_bottom_window();
+// Which window takes the HD surfaces and sizes the 3D raster: the bottom one
+// while engine A (the 3D) is on the bottom LCD, else the top one. Only one
+// of them composes the HD frame, so the other never shows a wrong LCD's.
+void nds_compute_host_set_bottom_hd(bool bottom);
+// The bottom window's drawable size; false when it has none yet.
+bool nds_compute_host_bottom_size(int* width, int* height);
 // `width` x 192 ARGB into the bottom window's present rect (the current
-// present mode), with an optional overlay as for the top window. True also
-// when the frame is skipped (no size yet, surface out of date).
+// present mode), with an optional overlay as for the top window. With
+// nds_compute_host_set_bottom_hd on and the 3D above 1x, the HD frame (from
+// `owned` when given) is composed there instead, as on the top window. True
+// also when the frame is skipped (no size yet, surface out of date).
 bool nds_compute_host_present_bottom(const uint32_t* pixels, unsigned width,
                                      const uint32_t* overlay,
                                      unsigned overlay_width,
                                      unsigned overlay_height,
-                                     NdsComputePresentTicks* ticks);
+                                     NdsComputePresentTicks* ticks,
+                                     const NdsComputePresentationFrame* owned = nullptr);
 #endif
 void nds_compute_host_stop();
 bool nds_compute_host_active();

@@ -2264,6 +2264,9 @@ struct FrontendPresentation {
     // window_ids[1] is kSecondDisplayWindowId, the id the surface's touches
     // arrive under, already in bottom-LCD content coordinates.
     bool dual = false;
+    // The LCD that takes the HD surfaces: shown_screen, or with dual the one
+    // engine A (the 3D) is on, whichever panel shows it.
+    int hd_screen = 0;
     SDL_Window* windows[2]{};
     SDL_Renderer* renderers[2]{};
     SDL_Texture* textures[2]{};
@@ -2644,6 +2647,20 @@ uint8_t requested_internal_scale_for(const FrontendPresentation& presentation,
                                      NdsPresentRect* rect_out = nullptr) {
     if (options.resolution_scale == 0u || !presentation.windows[0])
         return options.internal_resolution;
+#if defined(NDS_SECOND_DISPLAY)
+    // The 3D on the second display: its rect sizes it.
+    int bottom_w = 0, bottom_h = 0;
+    if (presentation.dual && presentation.hd_screen == 1 &&
+        nds_compute_host_bottom_size(&bottom_w, &bottom_h)) {
+        const NdsPresentRect rect = nds_present_rect(
+            options.window_mode, options.scaling, bottom_w, bottom_h,
+            presentation.screen_widths[1], kScreenHeight);
+        if (rect_out) *rect_out = rect;
+        return nds_auto_internal_scale(rect.h, kScreenHeight, options.scaling,
+                                       options.resolution_scale,
+                                       kNdsMaxInternalScale);
+    }
+#endif
     int drawable_w = 0, drawable_h = 0;
     window_drawable_size(presentation, 0, &drawable_w, &drawable_h);
     int content_w = 0, content_h = 0;
@@ -2665,7 +2682,7 @@ uint8_t requested_internal_scale_for(const FrontendPresentation& presentation,
     const NdsPresentRect rect = nds_single_layout(
         options.window_mode, options.scaling, drawable_w, drawable_h,
         content_w, content_h,
-        presentation.single
+        presentation.single && !presentation.dual
             ? (presentation.stacked ? 100 : options.second_screen_size)
             : 0,
         presentation.stacked).main;
@@ -4200,7 +4217,7 @@ bool g_present_synthetic = false;
 // Dual: the top LCD alone in the window (the single layout's path, its inset
 // off), then the bottom LCD into the second display with the stylus, the
 // savestate notice and the FPS counter over it, as on a separate bottom
-// window.
+// window. The 3D is HD on whichever of the two shows engine A's LCD.
 PresentationTicks present_dual(FrontendPresentation& presentation,
                                const uint32_t* top_pixels, int top_width,
                                const uint32_t* bottom_pixels, int bottom_width,
@@ -4235,11 +4252,18 @@ PresentationTicks present_dual(FrontendPresentation& presentation,
         draw_savestate_notice(target, savestate_notice);
         draw_fps_counter(target, fps_counter);
     }
+    // A packet's HD surfaces, when it made them for the bottom LCD.
+    NdsComputePresentationFrame owned{};
+    if (packet) {
+        owned = packet->gl;
+        owned.has_hd = packet->hd_screen == 1 && owned.has_hd;
+    }
     NdsComputePresentTicks bottom_ticks{};
     if (!nds_compute_host_present_bottom(
             bottom_pixels, static_cast<unsigned>(bottom_width),
             want_overlay ? overlay.data() : nullptr,
-            static_cast<unsigned>(bottom_width), kScreenHeight, &bottom_ticks)) {
+            static_cast<unsigned>(bottom_width), kScreenHeight, &bottom_ticks,
+            packet ? &owned : nullptr)) {
         // Not fatal: the game goes on on the main display.
         static bool logged = false;
         if (!logged) {
@@ -4318,6 +4342,10 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
                                   ) {
     PresentationTicks ticks{};
 #if defined(NDS_SECOND_DISPLAY)
+    // The LCD this frame's HD surfaces were made for.
+    nds_compute_host_set_bottom_hd(
+        presentation.dual &&
+        (packet ? packet->hd_screen : presentation.hd_screen) == 1);
     if (presentation.dual)
         return present_dual(presentation, top_pixels, top_width, bottom_pixels,
                             bottom_width, virtual_stylus_visible,
@@ -7773,8 +7801,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     }
                     presentation.shown_screen = shown;
                 }
-                hd_screen = shown;
+                // With the second display the 3D is HD on whichever panel
+                // shows engine A's LCD (DQ9's field: the bottom one).
+                hd_screen = presentation.dual ? (main_screen.main ? 1 : 0)
+                                              : shown;
             }
+            presentation.hd_screen = hd_screen;
             return hd_screen;
         };
 #if defined(NDS_SECOND_DISPLAY)
@@ -7838,7 +7870,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             handoff_hd_screen = choose_single_layout();
             nds_gpu2d_set_hd_screen(handoff_hd_screen);
             nds_gpu2d_set_fixed_layers_consumer(
-                presentation.gl_top && nds_compute_host_supports_layer());
+                presentation.gl_top && nds_compute_host_supports_layer() &&
+                !(presentation.dual && handoff_hd_screen == 1));
             update_smooth_3d();
         };
 #endif
@@ -8000,8 +8033,11 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             // them: the GPU host's window, for engine A's LCD (hd_screen,
             // also at 1x, without HD).
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
+            // The second display's present draws no layer: its LCD keeps
+            // those BGs in its image.
             nds_gpu2d_set_fixed_layers_consumer(
-                presentation.gl_top && nds_compute_host_supports_layer());
+                presentation.gl_top && nds_compute_host_supports_layer() &&
+                !(presentation.dual && hd_screen == 1));
 #endif
             const bool fixed_layers=nds_gpu2d_fixed_layers_requested();
             if (((options.adaptive_screens & NDS_ADAPTIVE_TOP) ||

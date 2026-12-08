@@ -244,6 +244,9 @@ unsigned g_raster_fixed = 1;
 std::string g_cache_directory;
 NdsPlumeContext g_context;
 bool g_logged_hd = false;
+// The HD frame goes to the second display's window, not the top one
+// (nds_compute_host_set_bottom_hd; Android only, else always false).
+bool g_bottom_hd = false;
 
 // Same role as the GL host's identity strings: read by host_info for the
 // diagnostics bundle, so fixed buffers that outlive any reader.
@@ -1055,6 +1058,51 @@ void record_compose(FrameSlot& slot, RenderTexture* raster, const NdsGpu2dHdFram
     commands.drawInstanced(3, 1, 0, 0);
 }
 
+// The HD composite is drawn at the raster's own density: straight into the
+// rect when the raster is exactly the rect's size (the default), otherwise
+// offscreen and then resampled like any image. This is the offscreen part,
+// recorded before the window's framebuffer is set.
+void record_compose_offscreen(FrameSlot& slot, RenderTexture* raster,
+                              const NdsGpu2dHdFrame& hd, int width,
+                              uint32_t raster_w, uint32_t raster_h) {
+    RenderCommandList& commands = *slot.commands;
+    RenderTexture* target = slot.compose.texture.get();
+    commands.barriers(RenderBarrierStage::GRAPHICS,
+                      RenderTextureBarrier(target, RenderTextureLayout::COLOR_WRITE));
+    commands.setFramebuffer(slot.compose.framebuffer.get());
+    commands.setViewports(RenderViewport(0.0f, 0.0f, float(raster_w), float(raster_h)));
+    commands.setScissors(RenderRect(0, 0, int32_t(raster_w), int32_t(raster_h)));
+    record_compose(slot, raster, hd, width);
+    commands.barriers(RenderBarrierStage::GRAPHICS,
+                      RenderTextureBarrier(target, RenderTextureLayout::SHADER_READ));
+    slot.compose.set->setTexture(0, target, RenderTextureLayout::SHADER_READ);
+}
+
+// The HD composite into the window's rect, its framebuffer set: composed
+// there directly, or the offscreen one resampled (a denser raster is box
+// resolved, every raster texel whose centre falls in the output pixel, any
+// ratio; a sparser one is filtered).
+void record_hd_into_rect(FrameSlot& slot, RenderTexture* raster,
+                         const NdsGpu2dHdFrame& hd, int width,
+                         const NdsPresentRect& rect, bool compose_direct,
+                         uint32_t raster_w, uint32_t raster_h, bool bilinear,
+                         uint32_t fb_width, uint32_t fb_height) {
+    if (compose_direct) {
+        RenderRect scissor;
+        if (clip_rect(rect, fb_width, fb_height, &scissor)) {
+            RenderCommandList& commands = *slot.commands;
+            commands.setViewports(RenderViewport(float(rect.x), float(rect.y),
+                                                 float(rect.w), float(rect.h)));
+            commands.setScissors(scissor);
+            record_compose(slot, raster, hd, width);
+        }
+        return;
+    }
+    const bool denser = int(raster_w) > rect.w || int(raster_h) > rect.h;
+    record_blit(slot, slot.compose.set.get(), rect, bilinear && !denser,
+                denser ? kBlitBoxResolve : 0u, fb_width, fb_height);
+}
+
 // The 3D raster for a presented rect: resolution_scale percent of the rect
 // itself, any size, or the fixed internal_resolution multiple of native.
 void request_raster(const NdsPresentRect& rect, int width, int height) {
@@ -1301,13 +1349,14 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     const NdsPresentRect& rect = layout.main;
     const NdsPresentRect band = nds_view_band(rect, view_w, width, view_h);
     // Size the next 3D frame by this rect: from here on 3D follows the
-    // window pixel for pixel, whatever its size.
-    request_raster(rect, view_w, view_h);
+    // window pixel for pixel, whatever its size. Unless the second display
+    // shows the 3D: then that window sizes it and composes the HD frame.
+    if (!g_bottom_hd) request_raster(rect, view_w, view_h);
 
     // HD: the compositor's layer surfaces for this frame plus a Plume raster.
     NdsGpu2dHdFrame hd{};
     uint32_t raster_w = 0, raster_h = 0;
-    RenderTexture* raster = nds_gpu3d_internal_scale() > 1u
+    RenderTexture* raster = nds_gpu3d_internal_scale() > 1u && !g_bottom_hd
         ? nds_plume3d_output(&raster_w, &raster_h) : nullptr;
     const bool have_hd = owned ? (hd = owned->hd, owned->has_hd)
                                : (raster && nds_gpu2d_hd_frame(&hd));
@@ -1348,9 +1397,7 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     if (!staged) return false;
     ticks->upload += SDL_GetPerformanceCounter() - start;
 
-    // The HD composite is drawn at the raster's own density: straight into
-    // the rect when the raster is exactly the rect's size (the default),
-    // otherwise offscreen and then resampled like any image.
+    // Straight into the rect, or offscreen (record_compose_offscreen).
     const bool compose_direct =
         hd_active && int(raster_w) == rect.w && int(raster_h) == rect.h;
     const bool compose_offscreen = hd_active && !compose_direct &&
@@ -1382,18 +1429,8 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     if (fine_overlay) record_fine_overlay_upload(slot);
     if (layer) record_upload(slot, kLayer);
     if (hd_active) record_hd_upload(slot);
-    if (compose_offscreen) {
-        RenderTexture* target = slot.compose.texture.get();
-        commands.barriers(RenderBarrierStage::GRAPHICS,
-                          RenderTextureBarrier(target, RenderTextureLayout::COLOR_WRITE));
-        commands.setFramebuffer(slot.compose.framebuffer.get());
-        commands.setViewports(RenderViewport(0.0f, 0.0f, float(raster_w), float(raster_h)));
-        commands.setScissors(RenderRect(0, 0, int32_t(raster_w), int32_t(raster_h)));
-        record_compose(slot, raster, hd, width);
-        commands.barriers(RenderBarrierStage::GRAPHICS,
-                          RenderTextureBarrier(target, RenderTextureLayout::SHADER_READ));
-        slot.compose.set->setTexture(0, target, RenderTextureLayout::SHADER_READ);
-    }
+    if (compose_offscreen)
+        record_compose_offscreen(slot, raster, hd, width, raster_w, raster_h);
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(backbuffer, RenderTextureLayout::COLOR_WRITE));
     commands.setFramebuffer(g_backend.framebuffers[image_index].get());
@@ -1402,20 +1439,9 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     commands.clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
     const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
-    if (compose_direct) {
-        RenderRect scissor;
-        if (clip_rect(rect, fb_width, fb_height, &scissor)) {
-            commands.setViewports(RenderViewport(float(rect.x), float(rect.y),
-                                                 float(rect.w), float(rect.h)));
-            commands.setScissors(scissor);
-            record_compose(slot, raster, hd, width);
-        }
-    } else if (compose_offscreen) {
-        // A denser raster is box resolved (every raster texel whose centre
-        // falls in the output pixel, any ratio); a sparser one is filtered.
-        const bool denser = int(raster_w) > rect.w || int(raster_h) > rect.h;
-        record_blit(slot, slot.compose.set.get(), rect, bilinear && !denser,
-                    denser ? kBlitBoxResolve : 0u, fb_width, fb_height);
+    if (hd_active) {
+        record_hd_into_rect(slot, raster, hd, width, rect, compose_direct,
+                            raster_w, raster_h, bilinear, fb_width, fb_height);
     } else {
         // The GL presenter's filter choice, at the CPU composite's own
         // density: nearest at the exact rect, bilinear resampled, and a box
@@ -1572,10 +1598,31 @@ bool create_bottom_slots() {
             image.set = g_backend.device->createDescriptorSet(image_set_desc());
             if (!image.set) return false;
         }
+        // The HD frame, while the 3D is on the bottom LCD.
+        slot.hd_staging = g_backend.device->createBuffer(
+            RenderBufferDesc::UploadBuffer(kHdImageBytes));
+        slot.compose_set = g_backend.device->createDescriptorSet(compose_set_desc());
+        slot.compose.set = g_backend.device->createDescriptorSet(image_set_desc());
+        if (!slot.hd_staging || !slot.compose_set || !slot.compose.set) return false;
     }
     return true;
 }
+bool g_logged_bottom_hd = false;
 }  // namespace
+
+void nds_compute_host_set_bottom_hd(bool bottom)
+{
+    g_bottom_hd = bottom;
+}
+
+bool nds_compute_host_bottom_size(int* width, int* height)
+{
+    if (!g_active || !g_bottom.swap_chain || g_bottom.swap_chain->isEmpty())
+        return false;
+    *width = int(g_bottom.swap_chain->getWidth());
+    *height = int(g_bottom.swap_chain->getHeight());
+    return *width > 0 && *height > 0;
+}
 
 void nds_compute_host_set_bottom_window(ANativeWindow* window)
 {
@@ -1618,7 +1665,8 @@ bool nds_compute_host_present_bottom(const uint32_t* pixels, unsigned width,
                                      const uint32_t* overlay,
                                      unsigned overlay_width,
                                      unsigned overlay_height,
-                                     NdsComputePresentTicks* ticks)
+                                     NdsComputePresentTicks* ticks,
+                                     const NdsComputePresentationFrame* owned)
 {
     if (!g_active || !g_bottom.swap_chain || !pixels) return false;
     if (width == 0 || width > kMaxWidth) return false;
@@ -1632,6 +1680,28 @@ bool nds_compute_host_present_bottom(const uint32_t* pixels, unsigned width,
         g_window_mode, g_scaling, int(fb_width), int(fb_height), int(width),
         int(kHeight));
 
+    // HD, as on the top window, while the 3D is on this LCD.
+    NdsGpu2dHdFrame hd{};
+    uint32_t raster_w = 0, raster_h = 0;
+    RenderTexture* raster = nullptr;
+    bool hd_active = false;
+    if (g_bottom_hd) {
+        request_raster(rect, int(width), int(kHeight));
+        raster = nds_gpu3d_internal_scale() > 1u
+            ? nds_plume3d_output(&raster_w, &raster_h) : nullptr;
+        const bool have_hd = owned ? (hd = owned->hd, owned->has_hd)
+                                   : (raster && nds_gpu2d_hd_frame(&hd));
+        hd_active = raster && have_hd && hd.width == int(width) &&
+                    hd.top_pixels && hd.below_pixels;
+        if (owned && hd_active) nds_gpu2d_note_owned_hd_presented();
+        if (hd_active && !g_logged_bottom_hd) {
+            g_logged_bottom_hd = true;
+            std::fprintf(stderr, "[plume] HD compose on the second display: 3D "
+                                 "raster %ux%u into a %dx%d rect\n",
+                         raster_w, raster_h, rect.w, rect.h);
+        }
+    }
+
     FrameSlot& slot = g_bottom.slots[g_bottom.slot];
     const bool have_overlay = overlay && overlay_width > 0 && overlay_height > 0 &&
                               overlay_width <= kMaxWidth * kOverlayMaxScale &&
@@ -1640,14 +1710,20 @@ bool nds_compute_host_present_bottom(const uint32_t* pixels, unsigned width,
                                                overlay_width > kMaxWidth);
     auto* staging = static_cast<uint8_t*>(slot.staging->map());
     if (!staging) return false;
-    bool staged = stage_image(slot, staging, kMain, pixels, int(width));
+    bool staged = hd_active || stage_image(slot, staging, kMain, pixels, int(width));
     if (staged && have_overlay && !fine_overlay)
         staged = stage_image(slot, staging, kOverlay, overlay, int(overlay_width));
     slot.staging->unmap();
     if (staged && fine_overlay)
         staged = stage_fine_overlay(slot, overlay, overlay_width, overlay_height);
+    if (staged && hd_active) staged = stage_hd(slot, hd);
     if (!staged) return false;
     if (ticks) ticks->upload += SDL_GetPerformanceCounter() - begin;
+    const bool compose_direct =
+        hd_active && int(raster_w) == rect.w && int(raster_h) == rect.h;
+    const bool compose_offscreen = hd_active && !compose_direct &&
+        ensure_compose_target(slot, raster_w, raster_h);
+    if (hd_active && !compose_direct && !compose_offscreen) return false;
 
     // As on the top window: acquired only once nothing else can fail.
     uint32_t image_index = 0;
@@ -1664,24 +1740,32 @@ bool nds_compute_host_present_bottom(const uint32_t* pixels, unsigned width,
     RenderTexture* backbuffer = chain.getTexture(image_index);
     RenderCommandList& commands = *slot.commands;
     commands.begin();
-    record_upload(slot, kMain);
+    if (!hd_active) record_upload(slot, kMain);
     if (have_overlay && !fine_overlay) record_upload(slot, kOverlay);
     if (fine_overlay) record_fine_overlay_upload(slot);
+    if (hd_active) record_hd_upload(slot);
+    if (compose_offscreen)
+        record_compose_offscreen(slot, raster, hd, int(width), raster_w, raster_h);
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(backbuffer, RenderTextureLayout::COLOR_WRITE));
     commands.setFramebuffer(g_bottom.framebuffers[image_index].get());
     commands.setViewports(RenderViewport(0.0f, 0.0f, float(fb_width), float(fb_height)));
     commands.setScissors(RenderRect(0, 0, int32_t(fb_width), int32_t(fb_height)));
     commands.clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
-    // The top window's CPU-composite filters.
     const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
-    const bool supersampled = int(width) > rect.w || int(kHeight) > rect.h;
-    const bool box_resolve =
-        (g_scaling == NdsScalingFilter::Integer && supersampled) ||
-        (g_scaling == NdsScalingFilter::Nearest && int(width) >= 2 * rect.w &&
-         int(kHeight) >= 2 * rect.h);
-    record_blit(slot, kMain, rect, bilinear && !box_resolve,
-                box_resolve ? kBlitBoxResolve : 0u, fb_width, fb_height);
+    if (hd_active) {
+        record_hd_into_rect(slot, raster, hd, int(width), rect, compose_direct,
+                            raster_w, raster_h, bilinear, fb_width, fb_height);
+    } else {
+        // The top window's CPU-composite filters.
+        const bool supersampled = int(width) > rect.w || int(kHeight) > rect.h;
+        const bool box_resolve =
+            (g_scaling == NdsScalingFilter::Integer && supersampled) ||
+            (g_scaling == NdsScalingFilter::Nearest &&
+             int(width) >= 2 * rect.w && int(kHeight) >= 2 * rect.h);
+        record_blit(slot, kMain, rect, bilinear && !box_resolve,
+                    box_resolve ? kBlitBoxResolve : 0u, fb_width, fb_height);
+    }
     if (have_overlay)
         record_blit(slot, kOverlay, rect, bilinear, kBlitKeepAlpha, fb_width,
                     fb_height);
