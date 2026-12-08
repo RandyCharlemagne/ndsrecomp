@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -43,6 +44,10 @@
 #include "shaders/ndsGxTransW.hlsl.spirv.h"
 #include "shaders/ndsGxShadowZ.hlsl.spirv.h"
 #include "shaders/ndsGxShadowW.hlsl.spirv.h"
+#include "shaders/ndsGxTransWDecoded.hlsl.spirv.h"
+#include "shaders/ndsGxTransZDecoded.hlsl.spirv.h"
+#include "shaders/ndsGxOpaqueWDecoded.hlsl.spirv.h"
+#include "shaders/ndsGxOpaqueZDecoded.hlsl.spirv.h"
 #include "shaders/ndsGxNull.hlsl.spirv.h"
 #include "shaders/ndsGxFinal.hlsl.spirv.h"
 #if defined(_WIN32)
@@ -55,6 +60,10 @@
 #include "shaders/ndsGxTransW.hlsl.dxil.h"
 #include "shaders/ndsGxShadowZ.hlsl.dxil.h"
 #include "shaders/ndsGxShadowW.hlsl.dxil.h"
+#include "shaders/ndsGxTransWDecoded.hlsl.dxil.h"
+#include "shaders/ndsGxTransZDecoded.hlsl.dxil.h"
+#include "shaders/ndsGxOpaqueWDecoded.hlsl.dxil.h"
+#include "shaders/ndsGxOpaqueZDecoded.hlsl.dxil.h"
 #include "shaders/ndsGxNull.hlsl.dxil.h"
 #include "shaders/ndsGxFinal.hlsl.dxil.h"
 #define NDS_DXIL(name) name##BlobDXIL, sizeof(name##BlobDXIL)
@@ -101,6 +110,13 @@ constexpr uint32_t kMaxRasterHeight = 192u * 16u;
 // A new raster size is taken once the request has held this many frames, so
 // dragging a window edge does not drain the GPU and reallocate every frame.
 constexpr uint32_t kResizeSettleFrames = 15;
+// Debug textures (NDS_PLUME_DEBUG_TEXTURES=1): every texture a frame draws
+// with, decoded by the CPU into a texture of its own that the draw samples,
+// so a capture (RenderDoc) shows images instead of raw VRAM bytes. Float
+// texels, the very values the shader's own decoding makes, so the picture
+// does not change.
+constexpr RenderFormat kDecodedFormat = RenderFormat::R32G32B32A32_FLOAT;
+constexpr uint32_t kDecodedTexelBytes = 16;
 
 using Clock = std::chrono::steady_clock;
 
@@ -193,6 +209,25 @@ struct RendererPolygon {
     uint32_t num_indices = 0;
     uint32_t indices_offset = 0;
     uint32_t render_key = 0;
+    // Debug textures: the set binding this polygon's decoded texture (null:
+    // the slot's render_set, for untextured polygons).
+    RenderDescriptorSet* set = nullptr;
+};
+
+// A decoded texture (debug textures), kept by its slot while frames keep
+// drawing with it, and decoded again when the memory it came from changes.
+struct DecodedTexture {
+    std::unique_ptr<RenderTexture> texture;
+    std::unique_ptr<RenderDescriptorSet> set;
+    uint64_t texture_generation = 0;
+    uint32_t page_generation = 0;
+    uint64_t frame = 0;   // the last frame that drew with it
+};
+
+struct DecodedUpload {
+    RenderTexture* texture;
+    uint32_t width, height, row_width;
+    uint64_t offset;
 };
 
 struct Slot {
@@ -205,6 +240,11 @@ struct Slot {
     std::unique_ptr<RenderDescriptorSet> render_set;
     std::unique_ptr<RenderDescriptorSet> final_set;
     bool submitted = false;
+    // Debug textures, by texture_key.
+    std::unordered_map<uint64_t, DecodedTexture> decoded;
+    std::unique_ptr<RenderBuffer> decoded_staging;
+    uint64_t decoded_staging_bytes = 0;
+    std::vector<DecodedUpload> decoded_uploads;
 };
 
 struct Targets {
@@ -223,6 +263,10 @@ struct Targets {
 
 struct Renderer {
     bool ready = false;
+    bool debug_textures = false;
+    // Bound where a draw has no decoded texture (debug textures).
+    std::unique_ptr<RenderTexture> blank;
+    bool blank_uploaded = false;
     // Pipelines are built on first use by the frame, and ahead of it by the
     // warm-up thread; the map is shared between the two.
     std::mutex pipelines_mutex;
@@ -259,13 +303,15 @@ struct Renderer {
 
 Renderer* g_renderer = nullptr;
 
-RenderDescriptorSetDesc render_set_desc() {
+// With debug textures, t3 is the draw's decoded texture.
+RenderDescriptorSetDesc render_set_desc(bool debug_textures) {
     static const RenderDescriptorRange ranges[] = {
         RenderDescriptorRange(RenderDescriptorRangeType::TEXTURE, 0, 1),
         RenderDescriptorRange(RenderDescriptorRangeType::TEXTURE, 1, 1),
         RenderDescriptorRange(RenderDescriptorRangeType::CONSTANT_BUFFER, 2, 1),
+        RenderDescriptorRange(RenderDescriptorRangeType::TEXTURE, 3, 1),
     };
-    return RenderDescriptorSetDesc(ranges, 3);
+    return RenderDescriptorSetDesc(ranges, debug_textures ? 4 : 3);
 }
 
 RenderDescriptorSetDesc final_set_desc() {
@@ -293,10 +339,17 @@ void wait_all(Renderer& r) {
 bool create_shaders(Renderer& r) {
     r.shaders_vs[0] = NDS_SHADER(ndsGxVertZ, "VSMainZ");
     r.shaders_vs[1] = NDS_SHADER(ndsGxVertW, "VSMainW");
-    r.shaders_ps[kOpaque][0] = NDS_SHADER(ndsGxOpaqueZ, "PSOpaqueZ");
-    r.shaders_ps[kOpaque][1] = NDS_SHADER(ndsGxOpaqueW, "PSOpaqueW");
-    r.shaders_ps[kTrans][0] = NDS_SHADER(ndsGxTransZ, "PSTransZ");
-    r.shaders_ps[kTrans][1] = NDS_SHADER(ndsGxTransW, "PSTransW");
+    if (r.debug_textures) {
+        r.shaders_ps[kOpaque][0] = NDS_SHADER(ndsGxOpaqueZDecoded, "PSOpaqueZDecoded");
+        r.shaders_ps[kOpaque][1] = NDS_SHADER(ndsGxOpaqueWDecoded, "PSOpaqueWDecoded");
+        r.shaders_ps[kTrans][0] = NDS_SHADER(ndsGxTransZDecoded, "PSTransZDecoded");
+        r.shaders_ps[kTrans][1] = NDS_SHADER(ndsGxTransWDecoded, "PSTransWDecoded");
+    } else {
+        r.shaders_ps[kOpaque][0] = NDS_SHADER(ndsGxOpaqueZ, "PSOpaqueZ");
+        r.shaders_ps[kOpaque][1] = NDS_SHADER(ndsGxOpaqueW, "PSOpaqueW");
+        r.shaders_ps[kTrans][0] = NDS_SHADER(ndsGxTransZ, "PSTransZ");
+        r.shaders_ps[kTrans][1] = NDS_SHADER(ndsGxTransW, "PSTransW");
+    }
     r.shaders_ps[kShadow][0] = NDS_SHADER(ndsGxShadowZ, "PSShadowZ");
     r.shaders_ps[kShadow][1] = NDS_SHADER(ndsGxShadowW, "PSShadowW");
     r.fullscreen_vs = NDS_SHADER(ndsFullscreenVert, "VSMain");
@@ -309,7 +362,7 @@ bool create_shaders(Renderer& r) {
 }
 
 bool create_layouts(Renderer& r) {
-    const RenderDescriptorSetDesc render_desc = render_set_desc();
+    const RenderDescriptorSetDesc render_desc = render_set_desc(r.debug_textures);
     RenderPipelineLayoutDesc desc;
     desc.descriptorSetDescs = &render_desc;
     desc.descriptorSetDescsCount = 1;
@@ -442,7 +495,7 @@ bool create_slots(Renderer& r) {
             RenderBufferDesc::UploadBuffer(kConfigBytes, RenderBufferFlag::CONSTANT));
         slot.staging = device().createBuffer(
             RenderBufferDesc::UploadBuffer(kStagingBytes));
-        slot.render_set = device().createDescriptorSet(render_set_desc());
+        slot.render_set = device().createDescriptorSet(render_set_desc(r.debug_textures));
         slot.final_set = device().createDescriptorSet(final_set_desc());
         if (!slot.commands || !slot.fence || !slot.vertices || !slot.indices ||
             !slot.config || !slot.staging || !slot.render_set || !slot.final_set)
@@ -451,6 +504,8 @@ bool create_slots(Renderer& r) {
         slot.render_set->setTexture(1, r.tex_pal.get(), RenderTextureLayout::SHADER_READ);
         slot.render_set->setBuffer(2, slot.config.get(), kConfigBytes);
         slot.final_set->setBuffer(2, slot.config.get(), kConfigBytes);
+        if (r.debug_textures)
+            slot.render_set->setTexture(3, r.blank.get(), RenderTextureLayout::SHADER_READ);
     }
     return true;
 }
@@ -497,6 +552,7 @@ bool resize_targets(Renderer& r, uint32_t width, uint32_t height) {
 
 void setup_polygon(RendererPolygon* rp, const Polygon* polygon) {
     rp->poly = polygon;
+    rp->set = nullptr;
     rp->render_key = (polygon->Attr >> 14) & 0x1;
     if (!polygon->IsShadowMask) {
         if (polygon->Translucent) {
@@ -512,6 +568,14 @@ void setup_polygon(RendererPolygon* rp, const Polygon* polygon) {
     } else {
         rp->render_key |= 0x30000;
     }
+}
+
+// The polygon attribute word the shaders get (VSInput words.z).
+uint32_t vertex_attr(const Polygon* poly) {
+    uint32_t attr = poly->Attr & 0x1F00C8F0;
+    if (poly->FacingView) attr |= 1u << 8;
+    if (poly->WBuffer) attr |= 1u << 9;
+    return attr;
 }
 
 struct Scale {
@@ -556,9 +620,7 @@ void build_polygons(Renderer& r, Scale scale) {
         rp.indices_offset = iidx;
         rp.num_indices = 0;
         const uint32_t first = vidx;
-        uint32_t vtxattr = poly->Attr & 0x1F00C8F0;
-        if (poly->FacingView) vtxattr |= 1u << 8;
-        if (poly->WBuffer) vtxattr |= 1u << 9;
+        const uint32_t vtxattr = vertex_attr(poly);
 
         if (poly->Type == 1) {
             // A line: its first two distinct vertices, as a quad one DS pixel
@@ -652,9 +714,11 @@ class Scene {
 public:
     // With no command list, nothing is drawn: every state the passes would
     // bind is collected into `states` instead (the warm-up's list).
+    // `base_set` is the descriptor set bound when the scene starts.
     Scene(Renderer& r, RenderCommandList* commands, bool wbuffer,
-          std::vector<DrawState>* states = nullptr)
-        : r_(r), commands_(commands), states_(states) { s_.wbuffer = wbuffer; }
+          std::vector<DrawState>* states = nullptr, RenderDescriptorSet* base_set = nullptr)
+        : r_(r), commands_(commands), states_(states), base_set_(base_set),
+          bound_set_(base_set) { s_.wbuffer = wbuffer; }
 
     DrawState& state() { return s_; }
     void program(Program p) { s_.program = p; }
@@ -678,19 +742,23 @@ public:
     void stencil_mask(uint32_t mask) { s_.write_mask = uint8_t(mask); }
 
     int single(int i) {
-        draw(r_.polygons[i].indices_offset, r_.polygons[i].num_indices);
+        draw(r_.polygons[i].indices_offset, r_.polygons[i].num_indices, r_.polygons[i].set);
         return 1;
     }
 
+    // With debug textures, a batch also ends where the texture changes.
     int batch(int i) {
         const uint32_t key = r_.polygons[i].render_key;
+        const RenderDescriptorSet* set = r_.polygons[i].set;
         int count = 0;
         uint32_t indices = 0;
-        for (int end = i; end < r_.num_polys && r_.polygons[end].render_key == key; ++end) {
+        for (int end = i; end < r_.num_polys && r_.polygons[end].render_key == key &&
+                          r_.polygons[end].set == set;
+             ++end) {
             ++count;
             indices += r_.polygons[end].num_indices;
         }
-        draw(r_.polygons[i].indices_offset, indices);
+        draw(r_.polygons[i].indices_offset, indices, r_.polygons[i].set);
         return count;
     }
 
@@ -731,16 +799,23 @@ private:
         commands_->setStencilReference(ref_);
     }
 
-    void draw(uint32_t first, uint32_t count) {
+    void draw(uint32_t first, uint32_t count, RenderDescriptorSet* set) {
         if (count == 0 && commands_) return;
         bind();
         if (failed_ || !commands_) return;
+        if (!set) set = base_set_;
+        if (set && set != bound_set_) {
+            commands_->setGraphicsDescriptorSet(set, 0);
+            bound_set_ = set;
+        }
         commands_->drawIndexedInstanced(count, 1, first, 0, 0);
     }
 
     Renderer& r_;
     RenderCommandList* commands_;
     std::vector<DrawState>* states_;
+    RenderDescriptorSet* base_set_;
+    const RenderDescriptorSet* bound_set_;
     DrawState s_;
     uint32_t ref_ = 0;
     const RenderPipeline* bound_ = nullptr;
@@ -999,6 +1074,257 @@ std::vector<DrawState> warm_states(Renderer& r) {
     return unique;
 }
 
+// ── Debug textures: gx.hlsl's TextureLookup on the CPU ──────────────────
+
+// What texMem / texPal hold, read where the shader reads them: VRAM, then
+// the texture pages below it, zero past the end (an out of range Load).
+struct TexMemory {
+    const melonDS::GPU& gpu;
+    const melonDS::GPU3D& g3;
+    uint32_t page;
+
+    uint32_t byte(int32_t addr) const {
+        uint32_t a = uint32_t(addr);
+        if (page != 0 && g3.TexPageData) {
+            const melonDS::GPU3D::TexPage& p = g3.TexPages[page];
+            const uint32_t off = a - p.TexLo;
+            if (off < p.TexSize) a = 0x80000u + page * 0x20000u + off;
+        }
+        if (a < kTexMemBytes) return gpu.VRAMFlat_Texture[a];
+        a -= uint32_t(kTexMemBytes);
+        const uint32_t p = a / melonDS::kTexPageTexBytes;
+        if (!g3.TexPageData || p >= melonDS::kTexPages) return 0;
+        return g3.TexPageTexture(p)[a % melonDS::kTexPageTexBytes];
+    }
+
+    uint32_t pal_entry(int32_t addr) const {
+        uint32_t a = uint32_t(addr);
+        if (page != 0 && g3.TexPageData) {
+            const melonDS::GPU3D::TexPage& p = g3.TexPages[page];
+            const uint32_t off = a - p.PalLo / 2u;
+            if (off < p.PalSize / 2u) a = 0x10000u + page * 0x4000u + off;
+        }
+        uint16_t c = 0;
+        if (a < kTexPalBytes / 2) {
+            std::memcpy(&c, gpu.VRAMFlat_TexPal + a * 2, 2);
+            return c;
+        }
+        a -= uint32_t(kTexPalBytes / 2);
+        const uint32_t p = a / (melonDS::kTexPagePalBytes / 2);
+        if (!g3.TexPageData || p >= melonDS::kTexPages) return 0;
+        std::memcpy(&c, g3.TexPagePalette(p) + (a % (melonDS::kTexPagePalBytes / 2)) * 2, 2);
+        return c;
+    }
+};
+
+struct Texel {
+    float r, g, b, a;
+};
+
+Texel bgr555(uint32_t c, float a) {
+    return {float(c & 31u) / 31.0f, float((c >> 5) & 31u) / 31.0f,
+            float((c >> 10) & 31u) / 31.0f, a};
+}
+
+Texel pal_color(const TexMemory& m, int32_t addr) {
+    const uint32_t c = m.pal_entry(addr);
+    return bgr555(c, float(c >> 15));
+}
+
+// The texel at (x, y), already wrapped: the Fetch* functions of gx.hlsl.
+Texel decode_texel(const TexMemory& m, int32_t texparam, int32_t paladdr, int32_t x, int32_t y) {
+    const int32_t tw = 8 << ((texparam >> 20) & 0x7);
+    const int32_t base = (texparam & 0xFFFF) << 3;
+    const float alpha0 = (texparam & (1 << 29)) != 0 ? 0.0f : 1.0f;
+    switch ((texparam >> 26) & 0x7) {
+        case 1: {   // A3I5
+            const int32_t pixel = int32_t(m.byte(base + y * tw + x));
+            int32_t alpha = pixel & 0xE0;
+            alpha = (alpha >> 3) + (alpha >> 6);
+            Texel t = pal_color(m, (paladdr << 3) + (pixel & 0x1F));
+            t.a = float(alpha) / 31.0f;
+            return t;
+        }
+        case 2: {   // 4 colours
+            int32_t pixel = int32_t(m.byte(base + ((y * tw + x) >> 2)));
+            pixel = (pixel >> (2 * (x & 3))) & 0x03;
+            Texel t = pal_color(m, (paladdr << 2) + pixel);
+            t.a = pixel > 0 ? 1.0f : alpha0;
+            return t;
+        }
+        case 3: {   // 16 colours
+            int32_t pixel = int32_t(m.byte(base + ((y * tw + x) >> 1)));
+            pixel = (x & 1) != 0 ? (pixel >> 4) : (pixel & 0x0F);
+            Texel t = pal_color(m, (paladdr << 3) + pixel);
+            t.a = pixel > 0 ? 1.0f : alpha0;
+            return t;
+        }
+        case 4: {   // 256 colours
+            const int32_t pixel = int32_t(m.byte(base + y * tw + x));
+            Texel t = pal_color(m, (paladdr << 3) + pixel);
+            t.a = pixel > 0 ? 1.0f : alpha0;
+            return t;
+        }
+        case 5: {   // 4x4 compressed
+            const int32_t addr = base + ((y & 0x3FC) * (tw >> 2)) + (x & 0x3FC) + (y & 0x3);
+            const int32_t val = (int32_t(m.byte(addr)) >> (2 * (x & 0x3))) & 0x3;
+            int32_t slot1addr = 0x20000 + ((addr & 0x1FFFC) >> 1);
+            if (addr >= 0x40000) slot1addr += 0x10000;
+            int32_t palinfo = int32_t(m.byte(slot1addr)) | (int32_t(m.byte(slot1addr + 1)) << 8);
+            const int32_t pal = (paladdr << 3) + ((palinfo & 0x3FFF) << 1);
+            palinfo >>= 14;
+            const auto mix = [&](float wa, float wb) {
+                const Texel a = pal_color(m, pal), b = pal_color(m, pal + 1);
+                return Texel{(a.r * wa + b.r * wb) / 8.0f, (a.g * wa + b.g * wb) / 8.0f,
+                             (a.b * wa + b.b * wb) / 8.0f, 1.0f};
+            };
+            const auto opaque = [&](int32_t i) {
+                Texel t = pal_color(m, pal + i);
+                t.a = 1.0f;
+                return t;
+            };
+            if (val == 0) return opaque(0);
+            if (val == 1) return opaque(1);
+            if (val == 2) {
+                if (palinfo == 1) {
+                    const Texel a = pal_color(m, pal), b = pal_color(m, pal + 1);
+                    return {(a.r + b.r) / 2.0f, (a.g + b.g) / 2.0f, (a.b + b.b) / 2.0f, 1.0f};
+                }
+                if (palinfo == 3) return mix(5.0f, 3.0f);
+                return opaque(2);
+            }
+            if (palinfo == 2) return opaque(3);
+            if (palinfo == 3) return mix(3.0f, 5.0f);
+            return {0.0f, 0.0f, 0.0f, 0.0f};
+        }
+        case 6: {   // A5I3
+            const int32_t pixel = int32_t(m.byte(base + y * tw + x));
+            Texel t = pal_color(m, (paladdr << 3) + (pixel & 0x07));
+            t.a = float((pixel & 0xF8) >> 3) / 31.0f;
+            return t;
+        }
+        default: {   // direct colour
+            const int32_t at = base + ((y * tw + x) << 1);
+            const uint32_t lo = m.byte(at), hi = m.byte(at + 1);
+            return {float(lo & 0x1F) / 31.0f, float((lo >> 5) | ((hi & 0x03) << 3)) / 31.0f,
+                    float((hi & 0x7C) >> 2) / 31.0f, float(hi >> 7)};
+        }
+    }
+}
+
+// What a decoded texture depends on: TEXIMAGE_PARAM without the wrap and
+// texcoord transform bits, the palette base and the texture page. 0 for an
+// untextured polygon.
+uint64_t texture_key(const Polygon* poly, uint32_t disp_cnt) {
+    if (((poly->TexParam >> 26) & 0x7) == 0 || (disp_cnt & 1u) == 0) return 0;
+    return uint64_t(poly->TexParam & 0x3FF0FFFFu) | (uint64_t(poly->TexPalette & 0x1FFFu) << 32) |
+           (uint64_t(melonDS::TexPageOfAttr(vertex_attr(poly))) << 48);
+}
+
+std::string texture_name(uint64_t key) {
+    static const char* const kFormats[] = {"none", "A3I5", "I2", "I4", "I8", "4x4", "A5I3", "direct"};
+    const uint32_t texparam = uint32_t(key);
+    char name[96];
+    std::snprintf(name, sizeof(name), "%s %ux%u tex 0x%05X pal 0x%04X%s page %u",
+                  kFormats[(texparam >> 26) & 7], 8u << ((texparam >> 20) & 7),
+                  8u << ((texparam >> 23) & 7), (texparam & 0xFFFFu) << 3,
+                  uint32_t(key >> 32) & 0x1FFFu, (texparam & (1u << 29)) ? " color0" : "",
+                  uint32_t(key >> 48));
+    return name;
+}
+
+// Gives every textured polygon of the frame its decoded texture's set,
+// decoding the textures that are new or whose memory changed into the
+// slot's staging (copied by the frame's command list, slot.decoded_uploads).
+void prepare_decoded(Renderer& r, Slot& slot, const melonDS::GPU& gpu,
+                     uint64_t texture_generation) {
+    const melonDS::GPU3D& g3 = gpu.GPU3D;
+    slot.decoded_uploads.clear();
+    std::vector<std::pair<uint64_t, DecodedTexture*>> stale;
+    uint64_t bytes = 0;
+    const auto add_upload = [&](RenderTexture* texture, uint32_t width, uint32_t height) {
+        // D3D12: rows of 256 bytes, footprints at 512.
+        const uint32_t row_width = (width + 15u) & ~15u;
+        bytes = (bytes + 511u) & ~uint64_t(511u);
+        slot.decoded_uploads.push_back({texture, width, height, row_width, bytes});
+        bytes += uint64_t(row_width) * height * kDecodedTexelBytes;
+    };
+    if (!r.blank_uploaded) add_upload(r.blank.get(), 1, 1);
+
+    for (int i = 0; i < r.num_polys; ++i) {
+        RendererPolygon& rp = r.polygons[i];
+        const uint64_t key = texture_key(rp.poly, g3.RenderDispCnt);
+        if (key == 0) continue;
+        DecodedTexture& d = slot.decoded[key];
+        if (!d.texture) {
+            const uint32_t texparam = uint32_t(key);
+            d.texture = device().createTexture(RenderTextureDesc::Texture2D(
+                8u << ((texparam >> 20) & 7), 8u << ((texparam >> 23) & 7), 1, kDecodedFormat));
+            d.set = device().createDescriptorSet(render_set_desc(true));
+            if (!d.texture || !d.set) {
+                slot.decoded.erase(key);
+                continue;
+            }
+            d.texture->setName(texture_name(key));
+            d.set->setTexture(0, r.tex_mem.get(), RenderTextureLayout::SHADER_READ);
+            d.set->setTexture(1, r.tex_pal.get(), RenderTextureLayout::SHADER_READ);
+            d.set->setBuffer(2, slot.config.get(), kConfigBytes);
+            d.set->setTexture(3, d.texture.get(), RenderTextureLayout::SHADER_READ);
+            d.texture_generation = ~texture_generation;
+        }
+        if (d.frame != r.frames + 1 &&
+            (d.texture_generation != texture_generation ||
+             d.page_generation != g3.TexPageGeneration)) {
+            d.texture_generation = texture_generation;
+            d.page_generation = g3.TexPageGeneration;
+            stale.emplace_back(key, &d);
+        }
+        d.frame = r.frames + 1;
+        rp.set = d.set.get();
+    }
+    // Textures this frame does not draw with go (the slot's last frame that
+    // could use them is done).
+    for (auto it = slot.decoded.begin(); it != slot.decoded.end();) {
+        if (it->second.frame != r.frames + 1) it = slot.decoded.erase(it);
+        else ++it;
+    }
+    const size_t first_texture = slot.decoded_uploads.size();
+    for (const auto& [key, d] : stale) {
+        const uint32_t texparam = uint32_t(key);
+        add_upload(d->texture.get(), 8u << ((texparam >> 20) & 7), 8u << ((texparam >> 23) & 7));
+    }
+    if (slot.decoded_uploads.empty()) return;
+
+    if (bytes > slot.decoded_staging_bytes) {
+        slot.decoded_staging = device().createBuffer(RenderBufferDesc::UploadBuffer(bytes));
+        slot.decoded_staging_bytes = slot.decoded_staging ? bytes : 0;
+    }
+    auto* out = slot.decoded_staging ? static_cast<uint8_t*>(slot.decoded_staging->map()) : nullptr;
+    if (!out) {
+        slot.decoded_uploads.clear();
+        for (const auto& [key, d] : stale) d->texture_generation = ~texture_generation;
+        return;
+    }
+    if (first_texture > 0) {
+        std::memset(out + slot.decoded_uploads[0].offset, 0, kDecodedTexelBytes);
+        r.blank_uploaded = true;
+    }
+    for (size_t i = 0; i < stale.size(); ++i) {
+        const uint64_t key = stale[i].first;
+        const DecodedUpload& u = slot.decoded_uploads[first_texture + i];
+        const int32_t texparam = int32_t(uint32_t(key));
+        const int32_t paladdr = int32_t((key >> 32) & 0x1FFFu);
+        const TexMemory memory{gpu, g3, uint32_t(key >> 48)};
+        for (uint32_t y = 0; y < u.height; ++y) {
+            auto* row = reinterpret_cast<Texel*>(
+                out + u.offset + uint64_t(y) * u.row_width * kDecodedTexelBytes);
+            for (uint32_t x = 0; x < u.width; ++x)
+                row[x] = decode_texel(memory, texparam, paladdr, int32_t(x), int32_t(y));
+        }
+    }
+    slot.decoded_staging->unmap();
+}
+
 std::vector<uint8_t> read_file(const std::string& path) {
     std::vector<uint8_t> data;
     FILE* file = std::fopen(path.c_str(), "rb");
@@ -1050,6 +1376,8 @@ bool nds_plume3d_start(const std::string& pipeline_cache_path) {
         delete r;
         return false;
     };
+    const char* debug_textures = std::getenv("NDS_PLUME_DEBUG_TEXTURES");
+    r->debug_textures = debug_textures && *debug_textures && std::strcmp(debug_textures, "0") != 0;
     if (!create_shaders(*r)) return fail("shader creation");
     if (!create_layouts(*r)) return fail("pipeline layout creation");
     r->tex_mem = device().createTexture(
@@ -1059,6 +1387,11 @@ bool nds_plume3d_start(const std::string& pipeline_cache_path) {
         RenderTextureDesc::Texture2D(1024, 64 + melonDS::kTexPages * kPagePalRows, 1,
                                      RenderFormat::R16_UINT));
     if (!r->tex_mem || !r->tex_pal) return fail("texture memory creation");
+    if (r->debug_textures) {
+        r->blank = device().createTexture(RenderTextureDesc::Texture2D(1, 1, 1, kDecodedFormat));
+        if (!r->blank) return fail("debug texture creation");
+        std::fprintf(stderr, "[plume3d] debug textures: decoded on the CPU, one per draw\n");
+    }
     if (!create_slots(*r)) return fail("frame slot creation");
     r->ready = true;
     g_renderer = r;
@@ -1168,6 +1501,7 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
     const Scale scale{float(t.width) / float(render_width) / 16.0f,
                       float(t.height) / 192.0f / 16.0f};
     build_polygons(r, scale);
+    if (r.debug_textures) prepare_decoded(r, slot, gpu, texture_generation);
 
     if (void* p = slot.vertices->map()) {
         std::memcpy(p, r.vertex_data, size_t(r.num_vertices) * sizeof(GxVertex));
@@ -1240,6 +1574,20 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
                 kTexMemBytes + kTexPalBytes + kPageTexBytes),
             0, 64);
     }
+    if (!slot.decoded_uploads.empty()) {
+        std::vector<RenderTextureBarrier> decoded;
+        for (const DecodedUpload& u : slot.decoded_uploads)
+            decoded.emplace_back(u.texture, RenderTextureLayout::COPY_DEST);
+        commands.barriers(RenderBarrierStage::COPY, decoded.data(), uint32_t(decoded.size()));
+        for (const DecodedUpload& u : slot.decoded_uploads)
+            commands.copyTextureRegion(
+                RenderTextureCopyLocation::Subresource(u.texture),
+                RenderTextureCopyLocation::PlacedFootprint(slot.decoded_staging.get(),
+                                                           kDecodedFormat, u.width, u.height, 1,
+                                                           u.row_width, u.offset));
+        for (RenderTextureBarrier& b : decoded) b.layout = RenderTextureLayout::SHADER_READ;
+        commands.barriers(RenderBarrierStage::GRAPHICS, decoded.data(), uint32_t(decoded.size()));
+    }
     const RenderTextureBarrier to_draw[] = {
         RenderTextureBarrier(r.tex_mem.get(), RenderTextureLayout::SHADER_READ),
         RenderTextureBarrier(r.tex_pal.get(), RenderTextureLayout::SHADER_READ),
@@ -1282,7 +1630,7 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
             RenderBufferReference(slot.indices.get()),
             uint32_t(r.num_indices * sizeof(uint32_t)), RenderFormat::R32_UINT);
         commands.setIndexBuffer(&index_view);
-        Scene scene(r, &commands, r.polygons[0].poly->WBuffer);
+        Scene scene(r, &commands, r.polygons[0].poly->WBuffer, nullptr, slot.render_set.get());
         render_scene(r, scene, g3.RenderDispCnt, g3.RenderClearAttr1);
         failed = scene.failed();
     }

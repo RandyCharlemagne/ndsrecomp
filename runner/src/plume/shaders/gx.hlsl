@@ -236,7 +236,20 @@ float4 TextureLookup(float2 st, uint3 attr) {
     }
 }
 
-float4 FinalColor(VSOutput input) {
+// Debug textures (NDS_PLUME_DEBUG_TEXTURES, the *Decoded entry points): the
+// draw's texture, decoded by the CPU as TextureLookup would (Plume3D.cpp
+// decode_texture), one RGBA32F texel per DS texel, so a capture shows it as
+// an image. Same wrapping, same values.
+[[vk::binding(3, 0)]] Texture2D<float4> texDecoded : register(t3);
+
+float4 DecodedLookup(float2 st, uint3 attr) {
+    const int texparam = int(attr.y);
+    const int tw = int(8) << ((texparam >> 20) & 0x7);
+    const int th = int(8) << ((texparam >> 23) & 0x7);
+    return texDecoded.Load(int3(WrapST(int4(int2(st), tw, th), texparam >> 16), 0));
+}
+
+float4 FinalColor(VSOutput input, bool decoded) {
     float4 vcol = input.color;
     const int polyattr = int(input.attr.x);
     const int blendmode = (polyattr >> 4) & 0x3;
@@ -248,7 +261,8 @@ float4 FinalColor(VSOutput input) {
     if (((input.attr.y >> 26) & 0x7u) == 0u || (config.dispCnt & 1u) == 0u) {
         col = vcol;
     } else {
-        const float4 tcol = TextureLookup(input.texcoord, input.attr);
+        const float4 tcol = decoded ? DecodedLookup(input.texcoord, input.attr)
+                                    : TextureLookup(input.texcoord, input.attr);
         if ((blendmode & 1) != 0) {
             col.rgb = tcol.rgb * tcol.a + vcol.rgb * (1.0 - tcol.a);   // decal
             col.a = vcol.a;
@@ -291,9 +305,9 @@ bool OnOutline(float3 edge) {
     return any(edge <= 0.0) || any(edge < grad * width);
 }
 
-PSOutput Opaque(VSOutput input, float depth) {
+PSOutput Opaque(VSOutput input, float depth, bool decoded) {
     const bool outline = OnOutline(input.edge);
-    const float4 col = FinalColor(input);
+    const float4 col = FinalColor(input, decoded);
     if (col.a < 30.5 / 31.0 || AlphaTested(col.a)) discard;
     PSOutput output;
     output.color = col;
@@ -303,8 +317,8 @@ PSOutput Opaque(VSOutput input, float depth) {
     return output;
 }
 
-PSOutput Translucent(VSOutput input, float depth) {
-    const float4 col = FinalColor(input);
+PSOutput Translucent(VSOutput input, float depth, bool decoded) {
+    const float4 col = FinalColor(input, decoded);
     if (col.a < 0.5 / 31.0 || col.a >= 30.5 / 31.0 || AlphaTested(col.a)) discard;
     PSOutput output;
     output.color = col;
@@ -332,12 +346,21 @@ PSOutputW WithDepth(PSOutput output, float depth) {
     return result;
 }
 
-PSOutput PSOpaqueZ(VSOutput input) { return Opaque(input, input.position.z); }
-PSOutput PSTransZ(VSOutput input) { return Translucent(input, input.position.z); }
+PSOutput PSOpaqueZ(VSOutput input) { return Opaque(input, input.position.z, false); }
+PSOutput PSTransZ(VSOutput input) { return Translucent(input, input.position.z, false); }
 PSOutput PSShadowZ(VSOutput input) { return ShadowMask(input, input.position.z); }
-PSOutputW PSOpaqueW(VSOutput input) { return WithDepth(Opaque(input, input.z), input.z); }
-PSOutputW PSTransW(VSOutput input) { return WithDepth(Translucent(input, input.z), input.z); }
+PSOutputW PSOpaqueW(VSOutput input) { return WithDepth(Opaque(input, input.z, false), input.z); }
+PSOutputW PSTransW(VSOutput input) { return WithDepth(Translucent(input, input.z, false), input.z); }
 PSOutputW PSShadowW(VSOutput input) { return WithDepth(ShadowMask(input, input.z), input.z); }
+
+PSOutput PSOpaqueZDecoded(VSOutput input) { return Opaque(input, input.position.z, true); }
+PSOutput PSTransZDecoded(VSOutput input) { return Translucent(input, input.position.z, true); }
+PSOutputW PSOpaqueWDecoded(VSOutput input) {
+    return WithDepth(Opaque(input, input.z, true), input.z);
+}
+PSOutputW PSTransWDecoded(VSOutput input) {
+    return WithDepth(Translucent(input, input.z, true), input.z);
+}
 
 // Stencil-only fullscreen draws (clearing the shadow bit): no colour output.
 void PSNull() {}

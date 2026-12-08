@@ -81,6 +81,10 @@ function(nds_add_plume_renderer target)
         "ndsGxTransW|gx.hlsl|PSTransW|pixel"
         "ndsGxShadowZ|gx.hlsl|PSShadowZ|pixel"
         "ndsGxShadowW|gx.hlsl|PSShadowW|pixel"
+        "ndsGxOpaqueZDecoded|gx.hlsl|PSOpaqueZDecoded|pixel"
+        "ndsGxOpaqueWDecoded|gx.hlsl|PSOpaqueWDecoded|pixel"
+        "ndsGxTransZDecoded|gx.hlsl|PSTransZDecoded|pixel"
+        "ndsGxTransWDecoded|gx.hlsl|PSTransWDecoded|pixel"
         "ndsGxNull|gx.hlsl|PSNull|pixel"
         "ndsGxFinal|gx.hlsl|PSFinal|pixel")
     set(_blob_headers)
